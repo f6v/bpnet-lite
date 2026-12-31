@@ -133,6 +133,9 @@ class ChromBPNet(torch.nn.Module):
 		This function will save the best full ChromBPNet model, as well as the
 		best accessibility model, found during training.
 
+		For the official recipe, use `bpnetlite.chrombpnet_train.fit_chrombpnet`,
+		which ports the official training loop and data pipeline.
+
 
 		Parameter
 		---------
@@ -189,7 +192,7 @@ class ChromBPNet(torch.nn.Module):
 		dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
 		
 		y_bias_profile, y_bias_counts = predict(self.bias, X_valid, 
-			batch_size=batch_size, dtype=dtype, device='cuda')
+			batch_size=batch_size, dtype=dtype, device=device)
 
 		self.logger = Logger(["Epoch", "Iteration", "Training Time",
 			"Validation Time", "Training MNLL", "Training Count MSE", 
@@ -203,17 +206,21 @@ class ChromBPNet(torch.nn.Module):
 		self.logger.start()
 		self.bias.eval()
 		for epoch in range(max_epochs):
-			for iteration, (X, y) in enumerate(training_data):
+			for iteration, data in enumerate(training_data):
+				X, y = data[0], data[1]
 				self.accessibility.train()
 
-				X = X.cuda().float()
-				y = y.cuda()
+				X = X.to(device).float()
+				y = y.to(device)
 
 				optimizer.zero_grad()
 
 				with torch.autocast(device_type=device, dtype=dtype):
 					acc_profile, acc_counts = self.accessibility(X)
 					bias_profile, bias_counts = self.bias(X)
+					n0, n1 = acc_profile.shape[-1], bias_profile.shape[-1]
+					w = (n1 - n0) // 2
+					bias_profile = bias_profile[:, :, w:n1-w]
 
 					y_profile = torch.nn.functional.log_softmax(acc_profile +
 						bias_profile, dim=-1)
@@ -228,7 +235,7 @@ class ChromBPNet(torch.nn.Module):
 					profile_loss_ = profile_loss.item()
 					count_loss_ = count_loss.item()
 
-					loss = profile_loss + self.accessibility.alpha * count_loss
+					loss = profile_loss + self.accessibility.count_loss_weight * count_loss
 					loss.backward()
 					optimizer.step()
 
@@ -243,6 +250,9 @@ class ChromBPNet(torch.nn.Module):
 							X_valid, batch_size=batch_size, device=device,
 							dtype=dtype)
 
+						n0, n1 = y_profile.shape[-1], y_bias_profile.shape[-1]
+						w = (n1 - n0) // 2
+						y_bias_profile = y_bias_profile[:, :, w:n1-w]
 						y_profile = torch.nn.functional.log_softmax(
 							y_profile + y_bias_profile, dim=-1)
 
@@ -258,7 +268,7 @@ class ChromBPNet(torch.nn.Module):
 						count_corr = measures['count_pearson']
 
 						valid_loss = measures['profile_mnll'].mean()
-						valid_loss += self.accessibility.alpha * measures['count_mse'].mean()
+						valid_loss += self.accessibility.count_loss_weight * measures['count_mse'].mean()
 						valid_time = time.time() - tic
 
 						self.logger.add([epoch, iteration, train_time, 
@@ -289,7 +299,7 @@ class ChromBPNet(torch.nn.Module):
 				break
 
 		torch.save(self, "{}.final.torch".format(self.name))
-		torch.save(self, "{}.accessibility.final.torch".format(self.name))
+		torch.save(self.accessibility, "{}.accessibility.final.torch".format(self.name))
 
 
 	@classmethod

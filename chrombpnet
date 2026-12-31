@@ -1,0 +1,338 @@
+#!/usr/bin/env python
+# ChromBPNet command-line tool
+# Trains ChromBPNet models with the official recipe on top of bpnetlite.
+# Torch and bpnetlite are imported inside the command handlers only, so that
+# `chrombpnet -h` and the subcommand help work without them installed.
+
+import os
+import sys
+import json
+import shlex
+import argparse
+import subprocess
+
+
+desc = """ChromBPNet tools for chromatin accessibility data (ATAC-seq, DNase-seq).
+	Steps, in order: `signal` builds a bigWig from alignments, `negatives`
+	samples GC-matched non-peak regions, `bias` trains the bias model on
+	non-peaks, and `fit` trains the accessibility model on top of a bias model
+	(trained by `fit` itself if no bias model is given). `bias` and `fit` read
+	their parameters from a JSON file that is merged over the defaults."""
+
+
+parser = argparse.ArgumentParser(description=desc)
+subparsers = parser.add_subparsers(help="Command to run.", required=True,
+	dest='cmd')
+
+#
+
+signal_parser = subparsers.add_parser("signal",
+	help="Convert alignments to a bigWig with bam2bw.")
+signal_parser.add_argument("-i", "--inputs", type=str, nargs='+', required=True,
+	help="BAM/SAM/tsv/bed files of aligned reads. One or more.")
+signal_parser.add_argument("-s", "--chrom_sizes", type=str, required=True,
+	help="Chromosome sizes file for the genome.")
+signal_parser.add_argument("-n", "--name", type=str, required=True,
+	help="Output prefix; writes NAME.bw.")
+signal_parser.add_argument("-d", "--data_type", type=str, default='ATAC',
+	choices=['ATAC', 'DNASE'],
+	help="Data type; sets the default read shifts. Default is ATAC.")
+signal_parser.add_argument("-ps", "--pos_shift", type=int, default=None,
+	help="Shift for + strand reads. Default is 4 for ATAC, 0 for DNASE.")
+signal_parser.add_argument("-ns", "--neg_shift", type=int, default=None,
+	help="Shift for - strand reads. Default is -4 for ATAC, 1 for DNASE.")
+signal_parser.set_defaults(func=lambda args: run_signal(args))
+
+#
+
+negatives_parser = subparsers.add_parser("negatives",
+	help="Sample GC-matched non-peak regions (official-style).")
+negatives_parser.add_argument("-i", "--peaks", type=str, required=True,
+	help="Peak narrowPeak file (may be gzipped).")
+negatives_parser.add_argument("-f", "--fasta", type=str, required=True,
+	help="Genome FASTA file.")
+negatives_parser.add_argument("-o", "--output", type=str, required=True,
+	help="Output BED file of non-peak regions.")
+negatives_parser.add_argument("-x", "--exclusion", type=str, nargs='+',
+	action='extend', default=[],
+	help="Exclusion BED files (e.g. blacklist), may be gzipped. Repeatable.")
+negatives_parser.add_argument("--fold", type=str, default=None,
+	help="JSON with keys 'train', 'valid' and optionally 'test' (chromosome lists).")
+negatives_parser.add_argument("-t", "--training_chroms", type=str, nargs='+',
+	default=None, help="Training chromosomes (instead of --fold).")
+negatives_parser.add_argument("-v", "--validation_chroms", type=str, nargs='+',
+	default=None, help="Validation chromosomes (instead of --fold).")
+negatives_parser.add_argument("-e", "--test_chroms", type=str, nargs='+',
+	default=[], help="Test chromosomes (instead of --fold). Optional.")
+negatives_parser.add_argument("-r", "--ratio", type=int, default=2,
+	help="Non-peaks per peak for train and valid peaks. Default is 2.")
+negatives_parser.add_argument("-l", "--in_window", type=int, default=2114,
+	help="Window width used for GC content and exclusion. Default is 2114.")
+negatives_parser.add_argument("--stride", type=int, default=1000,
+	help="Stride between candidate windows. Default is 1000.")
+negatives_parser.add_argument("--seed", type=int, default=1234,
+	help="Random seed for matching. Default is 1234.")
+negatives_parser.set_defaults(func=lambda args: run_negatives(args))
+
+#
+
+bias_parser = subparsers.add_parser("bias",
+	help="Train a ChromBPNet bias model (official recipe).")
+bias_parser.add_argument("-p", "--parameters", type=str, required=True,
+	help="JSON file with the parameters for the bias model.")
+bias_parser.set_defaults(func=lambda args: run_bias(args))
+
+#
+
+fit_parser = subparsers.add_parser("fit",
+	help="Train a ChromBPNet accessibility model (official recipe).")
+fit_parser.add_argument("-p", "--parameters", type=str, required=True,
+	help="JSON file with the parameters for the ChromBPNet model.")
+fit_parser.set_defaults(func=lambda args: run_fit(args))
+
+
+##########
+# DEFAULTS
+##########
+
+
+training_chroms = ["chr2", "chr4", "chr5", "chr7", "chr9", "chr10", "chr11",
+    "chr12", "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19",
+    "chr21", "chr22", "chrX", "chrY"]
+
+validation_chroms = ['chr8', 'chr20']
+
+
+# Keys shared by `bias` and `fit`.
+shared_defaults = {
+	'name': None,
+	'sequences': None,
+	'loci': None,
+	'negatives': None,
+	'signals': None,
+	'training_chroms': training_chroms,
+	'validation_chroms': validation_chroms,
+	'lr': 0.001,
+	'batch_size': 64,
+	'max_epochs': 50,
+	'early_stopping': 5,
+	'random_state': None,
+	'device': None,
+	'verbose': True,
+}
+
+required_keys = ('name', 'sequences', 'loci', 'negatives', 'signals')
+
+default_bias_parameters = dict(shared_defaults,
+	n_filters=128,
+	n_layers=4,
+	bias_threshold_factor=0.5,
+	outlier_threshold=0.9999,
+)
+
+default_fit_parameters = dict(shared_defaults,
+	n_filters=512,
+	n_layers=8,
+	max_jitter=500,
+	negative_ratio=0.1,
+	outlier_threshold=0.9999,
+	summits=True,
+	rescale_bias=True,
+	bias_model=None,
+	bias_fit_parameters={},
+)
+
+# Keys of `bias_fit_parameters` that override the bias model trained by `fit`.
+bias_fit_keys = ('n_filters', 'n_layers', 'bias_threshold_factor',
+	'outlier_threshold', 'max_epochs', 'early_stopping')
+
+
+def fail(message):
+	sys.exit("chrombpnet: " + message)
+
+
+def load_parameters(path, defaults, cmd):
+	"""Read a JSON parameter file and merge it over the defaults.
+
+	Unknown keys are an error. This runs before any heavy import.
+	"""
+
+	with open(path) as infile:
+		params = json.load(infile)
+
+	if not isinstance(params, dict):
+		fail("{}: {} must contain a JSON object.".format(cmd, path))
+
+	unknown = sorted(set(params) - set(defaults))
+	if unknown:
+		fail("{}: unknown key(s) in {}: {}. Valid keys are: {}".format(cmd,
+			path, ", ".join(unknown), ", ".join(sorted(defaults))))
+
+	merged = dict(defaults)
+	merged.update(params)
+
+	for key in ('loci', 'signals'):
+		value = merged[key]
+		if isinstance(value, list):
+			if len(value) != 1:
+				fail("{}: '{}' must be one file, got {}.".format(cmd, key,
+					len(value)))
+			merged[key] = value[0]
+
+	for key in required_keys:
+		if merged[key] is None:
+			fail("{}: required key '{}' is missing from {}.".format(cmd, key,
+				path))
+
+	return merged
+
+
+def shared_kwargs(params):
+	"""Keyword arguments shared by fit_bias and fit_chrombpnet."""
+
+	return dict(
+		name=params['name'],
+		sequences=params['sequences'],
+		signal=params['signals'],
+		loci=params['loci'],
+		negatives=params['negatives'],
+		training_chroms=list(params['training_chroms']),
+		validation_chroms=list(params['validation_chroms']),
+		lr=params['lr'],
+		batch_size=params['batch_size'],
+		max_epochs=params['max_epochs'],
+		early_stopping=params['early_stopping'],
+		random_state=params['random_state'],
+		device=params['device'],
+		verbose=params['verbose'],
+	)
+
+
+##########
+# COMMANDS
+##########
+
+
+def run_signal(args):
+	"""Run bam2bw to write NAME.bw from the aligned reads."""
+
+	defaults = {'ATAC': (4, -4), 'DNASE': (0, 1)}[args.data_type]
+	pos_shift = defaults[0] if args.pos_shift is None else args.pos_shift
+	neg_shift = defaults[1] if args.neg_shift is None else args.neg_shift
+
+	cmd = ['bam2bw'] + list(args.inputs) + ['-s', args.chrom_sizes,
+		'-n', args.name, '-u', '-ps', str(pos_shift), '-ns', str(neg_shift)]
+
+	print(shlex.join(cmd), flush=True)
+	subprocess.run(cmd, check=True)
+
+
+def run_negatives(args):
+	"""Sample GC-matched non-peaks with bpnetlite.chrombpnet_negatives."""
+
+	if args.fold is not None:
+		if args.training_chroms is not None or args.validation_chroms is not None:
+			fail("negatives: use either --fold or -t/-v, not both.")
+
+		with open(args.fold) as infile:
+			fold = json.load(infile)
+
+		for key in ('train', 'valid'):
+			if key not in fold:
+				fail("negatives: fold file {} has no '{}' key.".format(args.fold,
+					key))
+
+		training_chroms = fold['train']
+		validation_chroms = fold['valid']
+		test_chroms = fold.get('test', [])
+	else:
+		if args.training_chroms is None or args.validation_chroms is None:
+			fail("negatives: give --fold, or both -t and -v.")
+
+		training_chroms = args.training_chroms
+		validation_chroms = args.validation_chroms
+		test_chroms = args.test_chroms
+
+	from bpnetlite.chrombpnet_negatives import make_gc_matched_negatives
+
+	make_gc_matched_negatives(
+		peaks=args.peaks,
+		sequences=args.fasta,
+		training_chroms=training_chroms,
+		validation_chroms=validation_chroms,
+		test_chroms=test_chroms,
+		exclusion_lists=args.exclusion,
+		in_window=args.in_window,
+		stride=args.stride,
+		ratio=args.ratio,
+		random_state=args.seed,
+		output=args.output,
+		verbose=True,
+	)
+
+
+def run_bias(args):
+	"""Train a bias model with bpnetlite.chrombpnet_train.fit_bias."""
+
+	params = load_parameters(args.parameters, default_bias_parameters, 'bias')
+
+	from bpnetlite.chrombpnet_train import fit_bias
+
+	fit_bias(
+		n_filters=params['n_filters'],
+		n_layers=params['n_layers'],
+		bias_threshold_factor=params['bias_threshold_factor'],
+		outlier_threshold=params['outlier_threshold'],
+		**shared_kwargs(params)
+	)
+
+
+def run_fit(args):
+	"""Train an accessibility model, training the bias model first if needed."""
+
+	params = load_parameters(args.parameters, default_fit_parameters, 'fit')
+
+	bias_fit_parameters = dict(params['bias_fit_parameters'] or {})
+	unknown = sorted(set(bias_fit_parameters) - set(bias_fit_keys))
+	if unknown:
+		fail("fit: unknown key(s) in bias_fit_parameters: {}. Valid keys are: "
+			"{}".format(", ".join(unknown), ", ".join(bias_fit_keys)))
+
+	if params['bias_model'] is not None and not os.path.exists(
+		params['bias_model']):
+		fail("fit: bias_model {} does not exist.".format(params['bias_model']))
+
+	from bpnetlite.chrombpnet_train import fit_bias, fit_chrombpnet
+
+	shared = shared_kwargs(params)
+
+	bias_model = params['bias_model']
+	if bias_model is None:
+		bias_name = params['name'] + '.bias_fit'
+
+		bias_kwargs = dict(shared, name=bias_name)
+		bias_kwargs.update(bias_fit_parameters)
+		fit_bias(**bias_kwargs)
+
+		bias_model = bias_name + '.torch'
+
+	fit_chrombpnet(
+		bias_model=bias_model,
+		n_filters=params['n_filters'],
+		n_layers=params['n_layers'],
+		max_jitter=params['max_jitter'],
+		negative_ratio=params['negative_ratio'],
+		outlier_threshold=params['outlier_threshold'],
+		summits=params['summits'],
+		rescale_bias=params['rescale_bias'],
+		**shared
+	)
+
+
+def main(argv=None):
+	args = parser.parse_args(argv)
+	args.func(args)
+
+
+if __name__ == '__main__':
+	main()

@@ -4,7 +4,7 @@
 
 
 > [!IMPORTANT]
-> bpnet-lite is still under development. It is currently capable of loading models trained using the official Chrom/BPNet TensorFlow/Keras repositories into PyTorch and perfectly reproducing their outputs. It can also train BPNet models to parity with the official BPNet repository. However, it does not currently support training ChromBPNet models.
+> bpnet-lite is still under development. It is currently capable of loading models trained using the official Chrom/BPNet TensorFlow/Keras repositories into PyTorch and perfectly reproducing their outputs. It can also train BPNet models to parity with the official BPNet repository. ChromBPNet models can be trained with the `chrombpnet` command-line tool, which follows the official ChromBPNet recipe (see [Training ChromBPNet models](#training-chrombpnet-models-official-recipe)); parity with the official implementation is still being validated and is not yet established.
 
 [docs/tutorials](https://bpnet-lite.readthedocs.io/en/latest/)
 
@@ -94,8 +94,90 @@ X_attr = deep_lift_shap(bpnet, X)
 
 ![image](https://github.com/jmschrei/bpnet-lite/assets/3916816/e6f9bbdf-f107-4b3e-8b97-dc552af2239c)
 
-> [!Warning]
-> Several users have reported that the performance of ChromBPNet models trained using bpnet-lite underperforms those trained using the official ChromBPNet repo. Until we resolve these differences, we are removing support for *training* ChromBPNet models so as to not give a misleading impression of the performance these models can achieve. You can still load models trained using the official repository and use them as normal.
+> [!Note]
+> Several users have reported that ChromBPNet models trained with earlier versions of bpnet-lite underperformed those trained using the official ChromBPNet repo. The `chrombpnet` tool described below is a port of the official recipe, and its agreement with the official implementation is still being checked. You can also load models trained using the official repository and use them as normal.
+
+### Training ChromBPNet models (official recipe)
+
+Training runs in four steps. Each step writes files to the current directory.
+
+1. Build a bigWig of Tn5/DNase cut sites from your aligned reads (requires `bam2bw`). ATAC-seq reads are shifted +4/-4 by default; use `-d DNASE` for DNase-seq.
+
+```
+chrombpnet signal -i rep1.bam rep2.bam -s hg38.chrom.sizes -n sample -d ATAC
+```
+
+2. Sample GC-matched non-peak regions, excluding peaks and the exclusion lists (for example the ENCODE blacklist), at 2 non-peaks per peak. `--fold` takes a JSON with `train`, `valid` and optionally `test` chromosome lists; `-t`/`-v`/`-e` give the same lists on the command line.
+
+```
+chrombpnet negatives -i peaks.narrowPeak.gz -f hg38.fa -o negatives.bed -x blacklist.bed.gz --fold fold_0.json
+```
+
+3. Train the bias model on the low-count non-peak regions (128 filters, 4 layers).
+
+```
+chrombpnet bias -p bias.json
+```
+
+4. Train the accessibility model (512 filters, 8 layers) on top of the bias model. If `bias_model` is `null`, a bias model is first trained by this step as `NAME.bias_fit.torch`; otherwise the given model is used.
+
+```
+chrombpnet fit -p fit.json
+```
+
+Parameter files are JSON objects merged over the defaults; unknown keys are rejected. Example `bias.json`:
+
+```json
+{
+	"name": "bias",
+	"sequences": "hg38.fa",
+	"loci": "peaks.narrowPeak.gz",
+	"negatives": "negatives.bed",
+	"signals": ["sample.bw"],
+	"training_chroms": ["chr2", "chr4", "chr5", "chr7", "chr9", "chr10", "chr11", "chr12", "chr13", "chr14", "chr15", "chr16", "chr17", "chr18", "chr19", "chr21", "chr22", "chrX", "chrY"],
+	"validation_chroms": ["chr8", "chr20"],
+	"random_state": 1234,
+	"device": "cuda"
+}
+```
+
+Example `fit.json`, using the bias model from step 3:
+
+```json
+{
+	"name": "sample",
+	"sequences": "hg38.fa",
+	"loci": "peaks.narrowPeak.gz",
+	"negatives": "negatives.bed",
+	"signals": ["sample.bw"],
+	"bias_model": "bias.torch",
+	"outlier_threshold": 0.99,
+	"random_state": 1234,
+	"device": "cuda"
+}
+```
+
+`fit` also accepts `bias_fit_parameters` (any of `n_filters`, `n_layers`, `bias_threshold_factor`, `outlier_threshold`, `max_epochs`, `early_stopping`) to change the bias model it trains when `bias_model` is `null`. The defaults are set in the `chrombpnet` script (`default_bias_parameters` and `default_fit_parameters`).
+
+The recipe follows the official repository in the following ways:
+
+| Aspect | Recipe |
+|---|---|
+| Tn5 shift | +4/-4 for ATAC-seq (`signal`), 0/+1 for DNase-seq |
+| Non-peaks | GC-matched to the peaks, excluding peaks and exclusion lists, 2 per peak |
+| Centring | Peak summit (`summits: true`) |
+| Jitter | Peaks jittered by up to 500 bp; non-peaks not jittered |
+| Epoch sampling | Every peak once per epoch, plus a fresh 10% sample of non-peaks |
+| Count outliers | Two-sided count outlier filter (`outlier_threshold`, default 0.9999; the example `fit.json` uses 0.99) |
+| Count-loss weight | Median count divided by 10 |
+| Bias model | 128 filters, 4 layers, trained on low-count non-peaks |
+| Bias rescale | Count intercept of the bias model rescaled (`rescale_bias: true`) |
+| Initialisation | Glorot-uniform weights with zero biases |
+| Optimiser | Adam, learning rate 1e-3, epsilon 1e-7 |
+| Validation | Each epoch on peaks plus a 10% non-peak sample; patience 5; best weights restored |
+| Accessibility model | 512 filters, 8 layers |
+
+Parity with the official ChromBPNet implementation is being validated and is not yet established. The table describes the intended recipe, not measured agreement.
 
 ChromBPNet extends the original basepair-resolution modeling framework of BPNet to DNase-seq and ATAC-seq experiments. In these experiments, a more involved framework is necessary because the cutting enzymes themselves have a soft sequence preference that can distort the observed readouts. This means that if you care about the true basepair resolution shape of the profiles, e.g. you want to look at footprinting, you need to adjust the positioning of the reads by removing this bias. This is done in ChromBPNet through the initial training of a smaller BPNet model on background regions where the sequence bias is still present (the "bias model"), followed by freezing it and training a second larger model (the "accessibility model"), to predict the residual between the observed readouts in peaks and the predictions from the bias model. Together, the bias and accessibility models form a "ChromBPNet" model. Usually, the bias model is discarded after training the accessibility model, whose readouts can be viewed as de-biased versions of the experiments.
 

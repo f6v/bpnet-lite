@@ -2,11 +2,11 @@ from setuptools import setup
 
 setup(
     name='bpnet-lite',
-    version='1.1.0',
+    version='1.1.0+parity1',
     author='Jacob Schreiber',
     author_email='jmschreiber91@gmail.com',
     packages=['bpnetlite'],
-    scripts=['bpnet'],
+    scripts=['bpnet', 'chrombpnet'],
     url='https://github.com/jmschrei/bpnet-lite',
     license='LICENSE.txt',
     description='bpnet-lite is a minimal implementation of Chrom/BPNet, a neural network aimed at interpreting regulatory activity of the genome.',
@@ -21,6 +21,8 @@ setup(
         "modisco >= 2.0.0",
         "tangermeme >= 0.2.3",
 		"macs3",
-        "bam2bw"
+        "bam2bw",
+        "pyBigWig",
+        "pyfaidx"
     ],
 )

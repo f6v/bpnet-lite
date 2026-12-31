@@ -129,7 +129,8 @@ class PeakNegativeSampler(torch.utils.data.Dataset):
 
 		if self.random_state.uniform() >= self.negative_likelihood:
 			idx = self.peak_ordering[self.n_peaks_seen % self.n_peaks]
-			jitter = self.random_state.randint(self.max_jitter*2)
+			jitter = (self.random_state.randint(self.max_jitter*2)
+				if self.max_jitter > 0 else 0)
 			label = 1
  
 			X, y, X_ctl = self.peak_sequences, self.peak_signals, self.peak_controls
